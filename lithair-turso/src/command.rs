@@ -5,20 +5,27 @@
 //! calling, then check current policy inside the decision **before** looking up
 //! a receipt. Decisions must be deterministic and free of external effects;
 //! rollback cannot undo network, file or process changes. See the README.
-use crate::{Database, Error, Result, SqlModel, MAX_BATCH_SIZE, MAX_DOCUMENT_BYTES};
+use crate::{
+    execute_cached, query_cached, Database, Error, Result, SqlModel, MAX_BATCH_SIZE,
+    MAX_DOCUMENT_BYTES,
+};
 use serde_json::Value as Json;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     future::Future,
     panic::{catch_unwind, AssertUnwindSafe},
     pin::Pin,
     sync::Arc,
     task::Poll,
 };
-use turso::{params, Connection};
+use tokio::sync::Mutex as AsyncMutex;
+use turso::{params, Connection, Statement};
 
 /// The future a decision returns; it borrows the transaction view.
 pub type Decided<'a> = Pin<Box<dyn Future<Output = anyhow::Result<Decision>> + Send + 'a>>;
+
+/// The future a read-only snapshot returns; it borrows the transaction view.
+pub type ReadFuture<'a, T> = Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send + 'a>>;
 
 /// A record change. The whole batch commits or none of it does.
 pub enum Write {
@@ -61,27 +68,72 @@ pub enum Decision {
     Commit { writes: Vec<Write>, reply: Json },
 }
 
-/// Committed state inside the command transaction. Nothing else can write the
-/// database until the decision returns: reads and the commit are serializable.
+const GET_DOCUMENT_SQL: &str =
+    "SELECT body FROM lithair_documents_v1 WHERE namespace = ?1 AND model = ?2 AND id = ?3";
+
+/// Committed state inside a command or read-only transaction.
 pub struct View<'a> {
     connection: &'a Connection,
     commands: &'a Commands,
+    /// Prepared point-read statement reused across `get` and `get_many` calls
+    /// within the same transaction without re-entering the connection's
+    /// statement cache or cloning the compiled VDBE program on each lookup.
+    get_stmt: AsyncMutex<Option<Statement>>,
 }
-impl View<'_> {
+impl<'a> View<'a> {
+    fn new(connection: &'a Connection, commands: &'a Commands) -> Self {
+        Self { connection, commands, get_stmt: AsyncMutex::new(None) }
+    }
+
     pub async fn get(&self, collection: &str, key: &str) -> Result<Option<Json>> {
         self.commands.declared(collection)?;
-        let mut rows = self
-            .connection
-            .query(
-                "SELECT body FROM lithair_documents_v1 WHERE namespace = ?1 AND model = ?2 AND id = ?3",
-                params![self.commands.namespace.as_str(), collection, key],
-            )
-            .await?;
-        match rows.next().await? {
+        let mut guard = self.get_stmt.lock().await;
+        if guard.is_none() {
+            *guard = Some(self.connection.prepare_cached(GET_DOCUMENT_SQL).await?);
+        }
+        let stmt = guard.as_mut().expect("prepared above");
+        stmt.reset()?;
+        let mut rows =
+            stmt.query(params![self.commands.namespace.as_str(), collection, key]).await?;
+        let result = match rows.next().await? {
             Some(row) => Ok(Some(serde_json::from_str(&row.get::<String>(0)?)?)),
             None => Ok(None),
-        }
+        };
+        drop(rows);
+        result
     }
+
+    /// Read multiple known keys of one declared collection by reusing a single
+    /// prepared primary-key lookup statement across deduplicated keys. Keys
+    /// absent from the collection are omitted from the returned map.
+    pub async fn get_many<K: AsRef<str>>(
+        &self,
+        collection: &str,
+        keys: &[K],
+    ) -> Result<BTreeMap<String, Json>> {
+        self.commands.declared(collection)?;
+        let unique: BTreeSet<&str> = keys.iter().map(AsRef::as_ref).collect();
+        let mut found = BTreeMap::new();
+        if unique.is_empty() {
+            return Ok(found);
+        }
+        let mut guard = self.get_stmt.lock().await;
+        if guard.is_none() {
+            *guard = Some(self.connection.prepare_cached(GET_DOCUMENT_SQL).await?);
+        }
+        let stmt = guard.as_mut().expect("prepared above");
+        let namespace = self.commands.namespace.as_str();
+        for key in unique {
+            stmt.reset()?;
+            let mut rows = stmt.query(params![namespace, collection, key]).await?;
+            if let Some(row) = rows.next().await? {
+                found.insert(key.to_owned(), serde_json::from_str(&row.get::<String>(0)?)?);
+            }
+            drop(rows);
+        }
+        Ok(found)
+    }
+
     /// Read a typed record; refused unless the partition has this model's schema.
     pub async fn model<T: SqlModel>(&self, id: &str) -> Result<Option<T>> {
         schema_matches(
@@ -111,13 +163,12 @@ impl View<'_> {
                 crate::MAX_PAGE_SIZE
             )));
         }
-        let mut rows = self
-            .connection
-            .query(
-                "SELECT id, body FROM lithair_documents_v1 WHERE namespace = ?1 AND model = ?2 AND (?3 IS NULL OR id > ?3) ORDER BY id LIMIT ?4",
-                params![self.commands.namespace.as_str(), collection, after, i64::from(limit)],
-            )
-            .await?;
+        let mut rows = query_cached(
+            self.connection,
+            "SELECT id, body FROM lithair_documents_v1 WHERE namespace = ?1 AND model = ?2 AND (?3 IS NULL OR id > ?3) ORDER BY id LIMIT ?4",
+            params![self.commands.namespace.as_str(), collection, after, i64::from(limit)],
+        )
+        .await?;
         let mut page = Vec::new();
         while let Some(row) = rows.next().await? {
             page.push((row.get::<String>(0)?, serde_json::from_str(&row.get::<String>(1)?)?));
@@ -157,6 +208,50 @@ impl Database {
 }
 
 impl Commands {
+    /// Run a read-only snapshot over committed state without acquiring the
+    /// shared write connection or a `BEGIN IMMEDIATE` write lock.
+    ///
+    /// Multiple `read` calls execute concurrently on pooled `query_only`
+    /// connections under `BEGIN DEFERRED`, each observing a consistent snapshot
+    /// of committed writes. Use [`Self::execute`] whenever a decision may commit
+    /// writes or needs serializability against concurrent writers.
+    pub async fn read<T, F>(&self, inspect: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a View<'a>) -> ReadFuture<'a, T> + Send + 'static,
+    {
+        let mut reader = self.database.acquire_reader().await?;
+        let transaction = reader
+            .connection_mut()
+            .transaction_with_behavior(turso::transaction::TransactionBehavior::Deferred)
+            .await?;
+        let result = self.run_read(&transaction, inspect).await;
+        // Release the WAL read mark explicitly; propagate any rollback error.
+        transaction.rollback().await?;
+        reader.mark_reusable();
+        result
+    }
+
+    async fn run_read<T, F>(&self, connection: &Connection, inspect: F) -> Result<T>
+    where
+        F: for<'a> FnOnce(&'a View<'a>) -> ReadFuture<'a, T>,
+    {
+        let view = View::new(connection, self);
+        let panicked = || Error::Command(anyhow::anyhow!("read decision panicked"));
+        let mut future =
+            catch_unwind(AssertUnwindSafe(|| inspect(&view))).map_err(|_| panicked())?;
+        let result = std::future::poll_fn(|cx| {
+            match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
+                Ok(Poll::Pending) => Poll::Pending,
+                Ok(Poll::Ready(result)) => Poll::Ready(result.map_err(Error::Command)),
+                Err(_) => Poll::Ready(Err(panicked())),
+            }
+        })
+        .await;
+        drop(future);
+        result
+    }
+
     /// Run `decide` and commit its writes in one `BEGIN IMMEDIATE` transaction.
     /// Returns only after commit. An error or panic in the decision, or any
     /// invalid write, rolls back everything.
@@ -210,7 +305,7 @@ impl Commands {
     where
         F: for<'a> FnOnce(&'a View<'a>) -> Decided<'a>,
     {
-        let view = View { connection, commands: self };
+        let view = View::new(connection, self);
         // Catch panics while the transaction is still in scope, so rollback is
         // explicit rather than deferred to the connection's next use.
         let panicked = || Error::Command(anyhow::anyhow!("command decision panicked"));
@@ -256,20 +351,20 @@ impl Commands {
                         }
                         (None, None) => {}
                     }
-                    connection
-                        .execute(
-                            "INSERT INTO lithair_documents_v1 (namespace, model, id, body) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (namespace, model, id) DO UPDATE SET body = excluded.body",
-                            params![self.namespace.as_str(), collection, key, body],
-                        )
-                        .await?;
+                    execute_cached(
+                        connection,
+                        "INSERT INTO lithair_documents_v1 (namespace, model, id, body) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (namespace, model, id) DO UPDATE SET body = excluded.body",
+                        params![self.namespace.as_str(), collection, key, body],
+                    )
+                    .await?;
                 }
                 Write::Delete { .. } => {
-                    connection
-                        .execute(
-                            "DELETE FROM lithair_documents_v1 WHERE namespace = ?1 AND model = ?2 AND id = ?3",
-                            params![self.namespace.as_str(), collection, key],
-                        )
-                        .await?;
+                    execute_cached(
+                        connection,
+                        "DELETE FROM lithair_documents_v1 WHERE namespace = ?1 AND model = ?2 AND id = ?3",
+                        params![self.namespace.as_str(), collection, key],
+                    )
+                    .await?;
                 }
             }
         }
@@ -321,12 +416,12 @@ async fn stored_schema(
     namespace: &str,
     collection: &str,
 ) -> Result<Option<(u32, String)>> {
-    let mut rows = connection
-        .query(
-            "SELECT version, schema FROM lithair_schemas_v1 WHERE namespace = ?1 AND model = ?2",
-            params![namespace, collection],
-        )
-        .await?;
+    let mut rows = query_cached(
+        connection,
+        "SELECT version, schema FROM lithair_schemas_v1 WHERE namespace = ?1 AND model = ?2",
+        params![namespace, collection],
+    )
+    .await?;
     match rows.next().await? {
         Some(row) => Ok(Some((u32::try_from(row.get::<i64>(0)?).unwrap_or(0), row.get(1)?))),
         None => Ok(None),
