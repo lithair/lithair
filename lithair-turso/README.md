@@ -152,12 +152,22 @@ let reply = commands.execute(move |view| Box::pin(async move {
 })).await?;
 ```
 
-**Isolation.** `execute` takes the shared connection and opens `BEGIN IMMEDIATE`
-before calling the decision. No other command or store operation of the process
-runs until it commits or rolls back, so its reads and writes are serializable.
-Check authorization inside the decision, **before** looking up a receipt, so a
-revoked principal cannot replay. The decision must not block, sleep or perform
-I/O outside `View`, and must have no external effects: rollback cannot undo them.
+**Isolation.** `execute` takes the shared write connection and opens
+`BEGIN IMMEDIATE` before calling the decision. No other write command or store
+write of the process runs until it commits or rolls back, so write decisions are
+serializable. Check authorization inside the decision, **before** looking up a
+receipt, so a revoked principal cannot replay. The decision must not block,
+sleep or perform I/O outside `View`, and must have no external effects: rollback
+cannot undo them.
+
+**Read-only snapshots and multi-key reads.** Use `Commands::read` when a
+projection only inspects committed state and never writes: it runs on a bounded
+pool of `query_only` connections under `BEGIN DEFERRED`, so concurrent readers
+do not queue behind one another or behind a write transaction, while each read
+still observes a consistent snapshot. `View::get` and `View::get_many` reuse a
+prepared primary-key statement on the transaction view, and each connection
+keeps a 64 MiB lazy page-cache cap (`PRAGMA cache_size = -65536`) across
+commands.
 
 **Outcome.** The decision returns `Decision::Read(reply)` (nothing written) or
 `Decision::Commit { writes, reply }`. The reply is returned only after commit.
