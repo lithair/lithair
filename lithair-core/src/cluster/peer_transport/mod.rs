@@ -159,7 +159,7 @@ impl<C: RaftTypeConfig<NodeId = u64>> PeerTransport<C> {
         }
         anyhow::ensure!(!roots.is_empty(), "empty peer trust store");
         let roots = Arc::new(roots);
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
             roots.clone(),
             provider.clone(),
@@ -484,7 +484,7 @@ impl<C: RaftTypeConfig<NodeId = u64>> PeerTransport<C> {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(ca).unwrap();
         let client = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()

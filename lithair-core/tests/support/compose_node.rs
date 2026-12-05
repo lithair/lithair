@@ -288,7 +288,7 @@ async fn reject_unauthenticated(credentials: Credentials, id: u64) -> anyhow::Re
     let mut roots = rustls::RootCertStore::empty();
     roots.add(CertificateDer::from(credentials.ca))?;
     let client = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()?
     .with_root_certificates(roots)

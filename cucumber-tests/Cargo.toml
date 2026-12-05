@@ -117,7 +117,7 @@ harness = false
 openraft = { workspace = true, features = ["serde"] }
 openraft-memstore = "0.9"
 rcgen = "0.14"
-rustls = { version = "0.23", features = ["ring"] }
+rustls = { version = "0.23", features = ["aws-lc-rs"] }
 tokio-rustls = "0.26"
 hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
