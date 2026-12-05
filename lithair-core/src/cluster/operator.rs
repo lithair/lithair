@@ -174,7 +174,7 @@ pub(crate) fn prepare<C: openraft::RaftTypeConfig<NodeId = u64>>(
         roots.add(cert.clone())?;
     }
     let roots = Arc::new(roots);
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
         roots.clone(),
         provider.clone(),

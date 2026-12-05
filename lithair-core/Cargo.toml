@@ -46,7 +46,7 @@ sha2 = "0.10"
 hmac = "0.12"                  # HMAC for JWT signatures (crypto-secure)
 argon2 = "0.5"                 # Password hashing (OWASP recommended)
 base64 = "0.22"                # Proper base64 encoding/decoding
-rustls = { version = "0.23", features = ["ring"], optional = true }
+rustls = { version = "0.23", features = ["aws-lc-rs"], optional = true }
 tokio-rustls = { version = "0.26", optional = true }
 rustls-pemfile = { version = "2", optional = true }
 hex = "0.4"
