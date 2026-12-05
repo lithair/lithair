@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.21.2] - 2026-12-05
+
+`lithair-core`, `lithair-macros` and `lithair-cli` 1.21.2, `lithair-turso` 0.4.0
+and `lithair-postgres` 0.1.3: concurrent read snapshots, prepared statements,
+page cache retention and `View::get_many` in `lithair-turso` (#323, #324), and
+`rustls` migration from `ring` to `aws-lc-rs` with hybrid post-quantum TLS key
+exchange (#325).
+
+### Added
+
+- **Concurrent read-only snapshots and multi-key lookup in `lithair-turso` 0.4.0**
+  (#323, #324): `Commands::read` runs read-only snapshots concurrently on a
+  bounded pool of `query_only` connections under `BEGIN DEFERRED` without
+  blocking on the serializable `BEGIN IMMEDIATE` write lock. `Store::get` and
+  `Store::list_page` also read from the pool. `View::get_many` fetches multiple
+  deduplicated keys by reusing `View`'s prepared primary-key statement.
+
+### Changed
+
+- **`lithair-turso` prepared statements and page cache** (#323, #324):
+  `View::get`, `View::list`, `Commands::run` and `Store` queries use cached
+  prepared statements (`prepare_cached`), and connections configure a 64 MiB
+  lazy page-cache cap (`PRAGMA cache_size = -65536`) with a 5 s `busy_timeout`
+  so hot B-tree pages remain cached across commands.
+- **Migrated `rustls` crypto provider from `ring` to `aws-lc-rs`** (#325):
+  replaces deprecated `rustls::crypto::ring::default_provider()` calls across
+  `lithair-core` and `lithair-postgres` with `aws_lc_rs::default_provider()`,
+  enabling `X25519MLKEM768` hybrid post-quantum key exchange by default.
+
 ## [1.21.1] - 2026-11-03
 
 `lithair-core`, `lithair-macros` and `lithair-cli` 1.21.1: native cluster peers
